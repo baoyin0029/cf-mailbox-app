@@ -121,35 +121,113 @@ function decodeMimeText(str) {
   });
 }
 
+function getHeader(head, name) {
+  const lines = head.split(/\r?\n/);
+  let value = "";
+  for (const line of lines) {
+    if (/^\s+/.test(line) && value) { value += " " + line.trim(); continue; }
+    const m = line.match(new RegExp("^" + name + ":\\s*(.*)$", "i"));
+    value = m ? m[1].trim() : "";
+    if (m) break;
+  }
+  return decodeMimeText(value);
+}
+
+function decodeBody(body, encoding, charset) {
+  const enc = (encoding || "").toLowerCase();
+  let bytes;
+  if (enc.includes("base64")) {
+    try {
+      const clean = body.replace(/\s+/g, "").slice(0, 400000);
+      const bin = atob(clean);
+      bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    } catch { return body.slice(0, 30000); }
+  } else if (enc.includes("quoted-printable")) {
+    const clean = body.replace(/=\r?\n/g, "");
+    const out = [];
+    for (let i = 0; i < clean.length; i++) {
+      if (clean[i] === "=" && /^[0-9A-Fa-f]{2}$/.test(clean.slice(i + 1, i + 3))) {
+        out.push(parseInt(clean.slice(i + 1, i + 3), 16)); i += 2;
+      } else if (clean.charCodeAt(i) < 256) {
+        out.push(clean.charCodeAt(i));
+      } else {
+        for (const b of new TextEncoder().encode(clean[i])) out.push(b);
+      }
+    }
+    bytes = new Uint8Array(out);
+  } else {
+    bytes = new TextEncoder().encode(body);
+  }
+  const cs = (charset || "utf-8").replace(/["']/g, "").trim() || "utf-8";
+  try { return new TextDecoder(cs, { fatal: false }).decode(bytes); }
+  catch { return new TextDecoder("utf-8", { fatal: false }).decode(bytes); }
+}
+
+function splitMultipart(body, boundary) {
+  const marker = "--" + boundary;
+  const parts = [];
+  let cur = null;
+  for (const line of body.split(/\r?\n/)) {
+    const t = line.trim();
+    if (t === marker) {
+      if (cur) parts.push(cur.join("\n"));
+      cur = [];
+    } else if (t === marker + "--") {
+      if (cur) parts.push(cur.join("\n"));
+      break;
+    } else if (cur) cur.push(line);
+  }
+  return parts;
+}
+
+function pickBody(head, body, depth = 0) {
+  const ct = getHeader(head, "Content-Type");
+  const cte = getHeader(head, "Content-Transfer-Encoding");
+  const bMatch = ct.match(/boundary\s*=\s*"?([^";\s]+)"?/i);
+  if (bMatch && depth < 3) {
+    let plain = "", html = "", other = "";
+    for (const p of splitMultipart(body, bMatch[1])) {
+      const s = p.indexOf("\r\n\r\n") >= 0 ? "\r\n\r\n" : "\n\n";
+      const at = p.indexOf(s);
+      const ph = at >= 0 ? p.slice(0, at) : "";
+      const pb = at >= 0 ? p.slice(at + s.length) : "";
+      if (/attachment/i.test(getHeader(ph, "Content-Disposition"))) continue;
+      const pct = getHeader(ph, "Content-Type").toLowerCase();
+      const res = pickBody(ph, pb, depth + 1);
+      if (pct.includes("text/plain")) plain += (plain ? "\n" : "") + res;
+      else if (pct.includes("text/html")) html += res;
+      else if (!pct || pct.startsWith("text/")) other += (other ? "\n" : "") + res;
+    }
+    return plain || html || other;
+  }
+  const charset = (ct.match(/charset\s*=\s*"?([^";\s]+)"?/i) || [])[1] || "utf-8";
+  return decodeBody(body, cte, charset);
+}
+
+function htmlToText(s) {
+  return s.replace(/<(br|\/p|\/div|\/tr|tr)\b[^>]*>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"').replace(/&#39;/gi, "'").replace(/&amp;/gi, "&")
+    .replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
+}
+
 function parseEmail(bytes) {
-  let text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+  const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
   const sep = text.indexOf("\r\n\r\n") >= 0 ? "\r\n\r\n" : "\n\n";
   const cut = text.indexOf(sep);
   const head = cut >= 0 ? text.slice(0, cut) : "";
-  let body = cut >= 0 ? text.slice(cut + sep.length) : text;
+  const body = cut >= 0 ? text.slice(cut + sep.length) : text;
 
-  const header = (name) => {
-    const m = head.match(new RegExp("^" + name + ":\\s*(.+)$", "im"));
-    return m ? decodeMimeText(m[1].trim()) : "";
-  };
-  const subject = header("Subject").replace(/[\r\n]+/g, " ");
-  const fromRaw = header("From");
+  const subject = getHeader(head, "Subject").replace(/[\r\n]+/g, " ");
+  const fromRaw = getHeader(head, "From");
   const fromMatch = fromRaw.match(/<([^>]+@[^>]+)>/) || fromRaw.match(/([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/);
   const from = fromMatch ? fromMatch[1].toLowerCase() : fromRaw.slice(0, 120);
 
-  const encoding = header("Content-Transfer-Encoding").toLowerCase();
-  if (encoding.includes("base64")) {
-    try {
-      const clean = body.replace(/\s+/g, "");
-      const bin = atob(clean.slice(0, 400000));
-      body = new TextDecoder("utf-8", { fatal: false }).decode(Uint8Array.from(bin, c => c.charCodeAt(0)));
-    } catch { /* keep original */ }
-  } else if (encoding.includes("quoted-printable")) {
-    body = body.replace(/=\r?\n/g, "").replace(/=([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
-  }
-  // 去掉简单的 HTML 标签，正文以纯文本展示，前端再做转义
-  if (/<html|<body|<div|<p\b/i.test(body)) body = body.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
-  return { subject: subject.slice(0, 300) || "(无主题)", from: from.slice(0, 200) || "unknown", body: body.slice(0, 30000), rawText: text.slice(0, 100000) };
+  let out = pickBody(head, body);
+  if (/<html|<body|<div|<p\b|<br/i.test(out)) out = htmlToText(out);
+  return { subject: subject.slice(0, 300) || "(无主题)", from: from.slice(0, 200) || "unknown", body: out.slice(0, 30000), rawText: text.slice(0, 100000) };
 }
 
 function page(domain) {
@@ -304,9 +382,13 @@ export default {
     const m = path.match(/^\/api\/messages\/(\d+)$/);
     if (request.method === "GET" && m) {
       if (!me) return json({ error: "请先登录" }, 401);
-      const row = await env.DB.prepare("SELECT id, from_address, subject, body, received_at FROM messages WHERE id = ? AND to_address = ?").bind(Number(m[1]), me).first();
+      const row = await env.DB.prepare("SELECT id, from_address, subject, body, raw, received_at FROM messages WHERE id = ? AND to_address = ?").bind(Number(m[1]), me).first();
       if (!row) return json({ error: "邮件不存在" }, 404);
-      return json({ id: row.id, from: row.from_address, subject: row.subject, body: row.body, received_at: row.received_at });
+      let body = row.body;
+      if (row.raw && /^(This is a multi-part message|Content-Type:\s*multipart)/i.test(body)) {
+        try { body = parseEmail(new TextEncoder().encode(row.raw)).body; } catch { /* keep stored body */ }
+      }
+      return json({ id: row.id, from: row.from_address, subject: row.subject, body, received_at: row.received_at });
     }
     return json({ error: "Not found" }, 404);
   },
