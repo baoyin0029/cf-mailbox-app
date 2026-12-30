@@ -5,3 +5,6 @@ compatibility_date = "2025-05-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "cf-mailbox-db"
+
+[vars]
+MAIL_DOMAIN = "zayu007.de5.net"
