@@ -393,6 +393,11 @@ export default {
       return json({ ok: true }, 200, "");
     }
     const me = await readSession(request, env);
+    if (request.method === "GET" && path === "/api/last-raw") {
+      if (!me) return json({ error: "请先登录" }, 401);
+      const row = await env.DB.prepare("SELECT id, from_address, subject, raw FROM messages WHERE to_address = ? ORDER BY received_at DESC LIMIT 1").bind(me).first();
+      return json({ id: row?.id || null, from: row?.from_address || "", subject: row?.subject || "", raw: (row?.raw || "").slice(0, 12000) });
+    }
     if (request.method === "GET" && path === "/api/messages") {
       if (!me) return json({ error: "请先登录" }, 401);
       const { results } = await env.DB.prepare("SELECT id, from_address, subject, received_at FROM messages WHERE to_address = ? ORDER BY received_at DESC LIMIT 100").bind(me).all();
@@ -404,7 +409,7 @@ export default {
       const row = await env.DB.prepare("SELECT id, from_address, subject, body, raw, received_at FROM messages WHERE id = ? AND to_address = ?").bind(Number(m[1]), me).first();
       if (!row) return json({ error: "邮件不存在" }, 404);
       let body = row.body;
-      if (row.raw && /^(This is a multi-part message|Content-Type:\s*multipart)/i.test(body)) {
+      if (row.raw) {
         try { body = parseEmail(new TextEncoder().encode(row.raw)).body; } catch { /* keep stored body */ }
       }
       return json({ id: row.id, from: row.from_address, subject: row.subject, body, received_at: row.received_at });
