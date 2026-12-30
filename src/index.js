@@ -199,6 +199,7 @@ pre{white-space:pre-wrap;word-break:break-word;background:#f9fafb;border-radius:
 </div>
 </div><script>
 const $ = id => document.getElementById(id);
+function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 let domain = ${JSON.stringify(domain || "")}, current = null;
 function show(msg, isErr){ const w=$('warn'); w.textContent=msg; w.classList.remove('hide'); w.style.color=isErr?'#b91c1c':'#92400e'; }
 async function api(path, data){
