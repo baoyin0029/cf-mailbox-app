@@ -112,23 +112,43 @@ function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
+function decodeCharset(bytes, charset) {
+  let cs = (charset || "utf-8").toLowerCase().replace(/["']/g, "").trim();
+  if (/^(gbk|gb2312|gb18030)$/.test(cs)) cs = "gb18030";
+  try { return new TextDecoder(cs, { fatal: false }).decode(bytes); }
+  catch { return new TextDecoder("utf-8", { fatal: false }).decode(bytes); }
+}
+
 function decodeMimeText(str) {
-  return str.replace(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g, (_, _cs, enc, text) => {
+  return str.replace(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g, (_, cs, enc, text) => {
     try {
-      if (enc.toUpperCase() === "B") return new TextDecoder().decode(Uint8Array.from(atob(text), c => c.charCodeAt(0)));
-      return text.replace(/_/g, " ").replace(/=([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+      let bytes;
+      if (enc.toUpperCase() === "B") {
+        bytes = Uint8Array.from(atob(text), c => c.charCodeAt(0));
+      } else {
+        const clean = text.replace(/_/g, " ");
+        const out = [];
+        for (let i = 0; i < clean.length; i++) {
+          if (clean[i] === "=" && /^[0-9A-Fa-f]{2}$/.test(clean.slice(i + 1, i + 3))) {
+            out.push(parseInt(clean.slice(i + 1, i + 3), 16)); i += 2;
+          } else if (clean.charCodeAt(i) < 256) out.push(clean.charCodeAt(i));
+          else for (const b of new TextEncoder().encode(clean[i])) out.push(b);
+        }
+        bytes = new Uint8Array(out);
+      }
+      return decodeCharset(bytes, cs);
     } catch { return text; }
   });
 }
 
 function getHeader(head, name) {
   const lines = head.split(/\r?\n/);
-  let value = "";
+  let value = "", found = false;
   for (const line of lines) {
-    if (/^\s+/.test(line) && value) { value += " " + line.trim(); continue; }
     const m = line.match(new RegExp("^" + name + ":\\s*(.*)$", "i"));
-    value = m ? m[1].trim() : "";
-    if (m) break;
+    if (m) { value = m[1].trim(); found = true; continue; }
+    if (found && /^[ \t]+/.test(line)) { value += " " + line.trim(); continue; }
+    if (found) break;
   }
   return decodeMimeText(value);
 }
@@ -159,9 +179,7 @@ function decodeBody(body, encoding, charset) {
   } else {
     bytes = new TextEncoder().encode(body);
   }
-  const cs = (charset || "utf-8").replace(/["']/g, "").trim() || "utf-8";
-  try { return new TextDecoder(cs, { fatal: false }).decode(bytes); }
-  catch { return new TextDecoder("utf-8", { fatal: false }).decode(bytes); }
+  return decodeCharset(bytes, charset);
 }
 
 function splitMultipart(body, boundary) {
@@ -195,9 +213,10 @@ function pickBody(head, body, depth = 0) {
       if (/attachment/i.test(getHeader(ph, "Content-Disposition"))) continue;
       const pct = getHeader(ph, "Content-Type").toLowerCase();
       const res = pickBody(ph, pb, depth + 1);
-      if (pct.includes("text/plain")) plain += (plain ? "\n" : "") + res;
-      else if (pct.includes("text/html")) html += res;
-      else if (!pct || pct.startsWith("text/")) other += (other ? "\n" : "") + res;
+      if (!res) continue;
+      if (pct.includes("text/html")) html += res;
+      else if (pct.includes("text/plain")) plain += (plain ? "\n" : "") + res;
+      else other += (other ? "\n" : "") + res;
     }
     return plain || html || other;
   }
